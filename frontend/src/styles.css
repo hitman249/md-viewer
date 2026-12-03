@@ -261,6 +261,13 @@ body {
   font-size: 12px;
 }
 
+/* Панель поиска висит поверх содержимого у верхнего края окна. Когда открыта
+   панель и показан баннер внешнего изменения, баннер смещается вниз: иначе
+   панель перекрыла бы его кнопки. */
+.editor-banner.below-findbar {
+  margin-top: 48px;
+}
+
 .editor-banner-text {
   margin-right: auto;
   color: var(--muted);
@@ -293,6 +300,7 @@ body {
 }
 
 .editor-highlight,
+.editor-find,
 .editor-input {
   position: absolute;
   inset: 0;
@@ -318,9 +326,10 @@ body {
   pointer-events: none;
 }
 
-/* Скроллбар оверлея невидим, но сохраняет ту же ширину, что у textarea,
+/* Скроллбар оверлеев невидим, но сохраняет ту же ширину, что у textarea,
    поэтому перенос длинных строк в обоих слоях совпадает. */
 .editor-highlight::-webkit-scrollbar,
+.editor-find::-webkit-scrollbar,
 .editor-input::-webkit-scrollbar {
   width: 14px;
   height: 14px;
@@ -328,8 +337,35 @@ body {
 
 .editor-highlight::-webkit-scrollbar-thumb,
 .editor-highlight::-webkit-scrollbar-track,
-.editor-highlight::-webkit-scrollbar-corner {
+.editor-highlight::-webkit-scrollbar-corner,
+.editor-find::-webkit-scrollbar-thumb,
+.editor-find::-webkit-scrollbar-track,
+.editor-find::-webkit-scrollbar-corner {
   background: transparent;
+}
+
+/* Слой поиска редактора: текст вне совпадений прозрачен — его рисует слой
+   подсветки; <mark> кладёт непрозрачную подложку и тёмный текст поверх неё,
+   поэтому совпадение читается и внутри подсвеченного синтаксиса. */
+.editor-find {
+  overflow: auto;
+  background: transparent;
+  color: transparent;
+  pointer-events: none;
+}
+
+/* Подсветка совпадений в редакторе повторяет цвета поиска в просмотре */
+.editor-find mark.editor-find-hit {
+  background: #ffdf5d;
+  color: #1f2328;
+  padding: 0;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(214, 158, 46, 0.55);
+}
+
+.editor-find mark.editor-find-current {
+  background: #ff9d1e;
+  box-shadow: 0 0 0 2px rgba(217, 130, 43, 0.9);
 }
 
 .editor-input {
@@ -512,6 +548,42 @@ body {
 .markdown-body mark.search-current {
   background: #ff9d1e;
   box-shadow: 0 0 0 2px rgba(217, 130, 43, 0.9);
+}
+
+/* Полоса с адресом ссылки под курсором: как статусная строка браузера.
+   Висит у нижнего края окна поверх документа и не сдвигает текст при появлении.
+   pointer-events: none — полоса не перехватывает наведение на ссылку. */
+.linkbar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--code-bg);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: nowrap;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.linkbar-icon {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.linkbar-url {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--accent);
+  font-family: 'SF Mono', ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace;
 }
 
 /* Документ занимает всё пространство окна и прокручивается внутри него.

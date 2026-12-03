@@ -2,7 +2,7 @@
   import { onMount, onDestroy, tick } from 'svelte';
   import { invoke, convertFileSrc } from '@tauri-apps/api/core';
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import { highlightMarkdown } from './highlight.js';
+  import { highlightMarkdown, escapeHtml } from './highlight.js';
 
   // Окно без системного декора: системная рамка на этой системе рисуется оконным
   // менеджером и не перекрашивается из приложения, поэтому кнопки и рамку рисуем сами.
@@ -159,6 +159,10 @@
   const SEARCH_HIT_CLASS = 'search-hit';
   const SEARCH_CURRENT_CLASS = 'search-current';
 
+  /** Классы меток в слое поиска редактора (совпадение и текущее совпадение). */
+  const EDITOR_HIT_CLASS = 'editor-find-hit';
+  const EDITOR_CURRENT_CLASS = 'editor-find-current';
+
   /** Теги, текст внутри которых заведомо не является содержимым документа. */
   const SEARCH_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA']);
 
@@ -171,11 +175,20 @@
   /** Учитывать регистр при поиске. */
   let caseSensitive = false;
 
-  /** Найденные <mark>-элементы в порядке документа. */
+  /** Найденные <mark>-элементы в порядке документа (режим просмотра). */
   let hits = [];
 
-  /** Индекс текущего совпадения в hits; -1 — совпадений нет. */
+  /** Совпадения поиска в исходнике редактора: пары [начало, конец) в editText. */
+  let editorHits = [];
+
+  /** HTML слоя поиска редактора: текст с <mark> на совпадениях. */
+  let editorFindHtml = '';
+
+  /** Индекс текущего совпадения; -1 — совпадений нет. */
   let currentHit = -1;
+
+  /** Число совпадений в активном режиме — для счётчика и кнопок перехода. */
+  let hitCount = 0;
 
   /** Подпись счётчика совпадений в панели поиска. */
   let hitStatus = '';
@@ -185,6 +198,16 @@
 
   /** Поле ввода панели поиска (bind:this). */
   let searchInput;
+
+  /** Слой поиска редактора (bind:this): та же геометрия, что у textarea. */
+  let editorFindEl;
+
+  /** Идентификатор последнего запуска поиска — отсекает устаревшие асинхронные
+   *  результаты: слой редактора измеряется только после тика. */
+  let searchRunId = 0;
+
+  /** Адрес ссылки под курсором; пусто — полоса адреса снизу скрыта. */
+  let linkTarget = '';
 
   /** Загружает документ из Rust. silent — не показывать ошибку (фоновое обновление),
    *  keepScroll — вернуть прокрутку на прежнее место, force — перезаписать
@@ -255,10 +278,13 @@
     name = doc.name;
     baseDir = doc.base_dir;
     revision = doc.revision;
+    // Разметка пересоздаётся: ссылка под курсором исчезает вместе со старым DOM.
+    linkTarget = '';
   }
 
-  /** Резолвит относительный путь к картинке в абсолютный относительно baseDir. */
-  function resolveImagePath(rel) {
+  /** Резолвит относительный локальный путь в абсолютный относительно baseDir.
+   *  Используется для картинок и для показа адреса локальной ссылки. */
+  function resolveLocalPath(rel) {
     if (rel.startsWith('/')) return rel;
     const out = baseDir.split('/').slice();
     for (const part of rel.split('/')) {
@@ -339,7 +365,7 @@
       } catch {
         raw = src;
       }
-      img.src = convertFileSrc(resolveImagePath(raw));
+      img.src = convertFileSrc(resolveLocalPath(raw));
     });
   }
 
@@ -369,6 +395,19 @@
     return () => window.removeEventListener('keydown', onGlobalKeydown);
   });
 
+  // Показ адреса ссылки под курсором: делегирование на корне документа.
+  // Слушатели живут на самом DOM, а не в разметке: <main> статичен, а ссылки
+  // внутри {@html} пересоздаются без переподписки.
+  onMount(() => {
+    if (!documentRoot) return;
+    documentRoot.addEventListener('mouseover', onContentMouseOver);
+    documentRoot.addEventListener('mouseout', onContentMouseOut);
+    return () => {
+      documentRoot.removeEventListener('mouseover', onContentMouseOver);
+      documentRoot.removeEventListener('mouseout', onContentMouseOut);
+    };
+  });
+
   // Обработка кликов по ссылкам:
   // - http/https — открываем во внешнем браузере по умолчанию в системе;
   // - локальный путь (в т.ч. относительный .md) — открываем в новом экземпляре программы;
@@ -378,6 +417,7 @@
     if (!a) return;
     const href = a.getAttribute('href') || '';
     event.preventDefault();
+    linkTarget = '';
     if (!href || href.startsWith('#')) return;
     if (/^https?:\/\//i.test(href)) {
       invoke('open_url', { url: href }).catch(() => {});
@@ -388,6 +428,45 @@
       return;
     }
     invoke('open_md', { path: href }).catch(() => {});
+  }
+
+  /** Наведение на ссылку: показываем адрес, куда она ведёт, в полосе снизу
+   *  окна. Работает только в просмотре: в редакторе разметка скрыта. */
+  function onContentMouseOver(event) {
+    if (editMode) return;
+    const anchor = event.target.closest('a');
+    if (!anchor) return;
+    linkTarget = describeLinkTarget(anchor.getAttribute('href') || '');
+  }
+
+  /** Уход с ссылки скрывает полосу адреса. Переход между узлами одной ссылки
+   *  (span внутри <a>) не должен мигать: relatedTarget остаётся внутри неё. */
+  function onContentMouseOut(event) {
+    const anchor = event.target.closest('a');
+    if (!anchor) return;
+    const next = event.relatedTarget;
+    if (next instanceof Node && anchor.contains(next)) return;
+    linkTarget = '';
+  }
+
+  /** Готовит адрес ссылки к показу: якорь и ссылки со схемой — как есть,
+   *  относительный локальный путь резолвится от папки документа.
+   *  Значение атрибута декодируем: comrak процент-кодирует путь. */
+  function describeLinkTarget(href) {
+    if (!href) return '';
+    if (href.startsWith('#')) return href;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return href;
+    let raw = href;
+    try {
+      raw = decodeURIComponent(href);
+    } catch {
+      // Некорректное процент-кодирование не должно ломать показ адреса.
+      raw = href;
+    }
+    const hashIndex = raw.indexOf('#');
+    const path = hashIndex >= 0 ? raw.slice(0, hashIndex) : raw;
+    const hash = hashIndex >= 0 ? raw.slice(hashIndex) : '';
+    return resolveLocalPath(path) + hash;
   }
 
   // Перетаскивание безрамного окна: ручной startDragging (на Linux data-tauri-drag-region
@@ -433,7 +512,8 @@
   }
 
   // Счётчик пересчитывается при смене строки, числа совпадений и текущего индекса.
-  $: hitStatus = formatHitStatus(query, hits.length, currentHit);
+  $: hitCount = editMode ? editorHits.length : hits.length;
+  $: hitStatus = formatHitStatus(query, hitCount, currentHit);
 
   /** Экранирует спецсимволы регулярного выражения: строка поиска — литерал. */
   function escapeRegExp(text) {
@@ -464,11 +544,10 @@
     return nodes;
   }
 
-  /** Обёртывает все вхождения regex в тексте узла элементами <mark>.
-   *  Совпадение ищется в пределах одного текстового узла: фраза, разбитая
-   *  подсветкой синтаксиса на несколько <span>, целиком не найдётся. */
-  function markMatchesInTextNode(node, regex) {
-    const text = node.nodeValue;
+  /** Возвращает пары [начало, конец) всех вхождений regex в тексте.
+   *  Пустые совпадения (например, от одинокого суррогата) пропускаем:
+   *  нулевой диапазон нельзя обернуть в <mark>. */
+  function collectMatchRanges(text, regex) {
     const ranges = [];
     regex.lastIndex = 0;
     let match;
@@ -479,6 +558,15 @@
       }
       ranges.push([match.index, match.index + match[0].length]);
     }
+    return ranges;
+  }
+
+  /** Обёртывает все вхождения regex в тексте узла элементами <mark>.
+   *  Совпадение ищется в пределах одного текстового узла: фраза, разбитая
+   *  подсветкой синтаксиса на несколько <span>, целиком не найдётся. */
+  function markMatchesInTextNode(node, regex) {
+    const text = node.nodeValue;
+    const ranges = collectMatchRanges(text, regex);
     if (ranges.length === 0) return;
 
     const fragment = document.createDocumentFragment();
@@ -511,8 +599,66 @@
     parents.forEach((parent) => parent.normalize());
   }
 
-  /** Подсвечивает текущее совпадение и подматывает контейнер документа к нему. */
+  /** Снимает подсветку и результаты поиска в обоих режимах: метки просмотра
+   *  из DOM, совпадения и слой редактора — из состояния. */
+  function resetSearchState() {
+    clearHighlightMarks();
+    hits = [];
+    editorHits = [];
+    editorFindHtml = '';
+    currentHit = -1;
+  }
+
+  /** Собирает HTML слоя поиска редактора: вне совпадений текст прозрачен
+   *  (его рисует слой подсветки), совпадения — <mark>. Завершающий \n нужен,
+   *  чтобы слой занимал ту же высоту, что textarea: highlightMarkdown
+   *  добавляет такой же перевод строки под каретку. */
+  function buildEditorFindHtml(text, ranges) {
+    const parts = [];
+    let cursor = 0;
+    for (const [start, end] of ranges) {
+      if (start > cursor) parts.push(escapeHtml(text.slice(cursor, start)));
+      parts.push(`<mark class="${EDITOR_HIT_CLASS}">${escapeHtml(text.slice(start, end))}</mark>`);
+      cursor = end;
+    }
+    parts.push(escapeHtml(text.slice(cursor)));
+    return parts.join('') + '\n';
+  }
+
+  /** Выбирает стартовое совпадение в редакторе: первое видимое в textarea
+   *  или ближайшее ниже него (если ниже ничего нет — первое в документе),
+   *  чтобы поиск не подматывал редактор в начало. */
+  function pickInitialEditorHit() {
+    if (!editorInput || !editorFindEl || editorHits.length === 0) return 0;
+    const viewTop = editorInput.getBoundingClientRect().top;
+    const marks = editorFindEl.querySelectorAll(`mark.${EDITOR_HIT_CLASS}`);
+    for (let index = 0; index < marks.length; index += 1) {
+      if (marks[index].getBoundingClientRect().bottom >= viewTop) return index;
+    }
+    return 0;
+  }
+
+  /** Подматывает textarea к совпадению так, чтобы оно оказалось в центре окна.
+   *  Слой поиска имеет ту же геометрию, что и textarea, поэтому его scrollTop
+   *  после прокрутки — это и есть нужный scrollTop редактора. */
+  function scrollEditorToHit(mark) {
+    if (!mark || !editorInput || !editorFindEl) return;
+    const offset = mark.getBoundingClientRect().top - editorFindEl.getBoundingClientRect().top;
+    editorInput.scrollTop = Math.max(0, editorInput.scrollTop + offset - editorInput.clientHeight / 2);
+    syncEditorScroll();
+  }
+
+  /** Подсвечивает текущее совпадение и подматывает контейнер к нему.
+   *  В просмотре совпадения — элементы <mark>, в редакторе — метки слоя поиска. */
   function showCurrentHit(scroll = true) {
+    if (editMode) {
+      const marks = editorFindEl ? Array.from(editorFindEl.querySelectorAll(`mark.${EDITOR_HIT_CLASS}`)) : [];
+      marks.forEach((mark, index) => {
+        mark.classList.toggle(EDITOR_CURRENT_CLASS, index === currentHit);
+      });
+      if (scroll && currentHit >= 0) scrollEditorToHit(marks[currentHit]);
+      return;
+    }
     hits.forEach((mark, index) => {
       mark.classList.toggle(SEARCH_CURRENT_CLASS, index === currentHit);
     });
@@ -522,8 +668,9 @@
 
   /** Переход к следующему (delta=1) или предыдущему (delta=-1) совпадению по кругу. */
   function stepSearch(delta) {
-    if (hits.length === 0) return;
-    currentHit = (currentHit + delta + hits.length) % hits.length;
+    const total = editMode ? editorHits.length : hits.length;
+    if (total === 0) return;
+    currentHit = (currentHit + delta + total) % total;
     showCurrentHit();
   }
 
@@ -538,14 +685,34 @@
   }
 
   /** Пересобирает подсветку под текущую строку и переходит к стартовому совпадению.
-   *  scroll=false — не трогать прокрутку (фоновое обновление документа). */
-  function runSearch({ scroll = true } = {}) {
-    clearHighlightMarks();
-    hits = [];
-    currentHit = -1;
-    if (!query || !documentRoot) return;
+   *  Просмотр ищет по текстовым узлам готового HTML, редактор — по editText и
+   *  рисует совпадения в отдельном слое над подсветкой. scroll=false — не трогать
+   *  прокрутку (фоновое обновление документа или правка текста). */
+  async function runSearch({ scroll = true } = {}) {
+    searchRunId += 1;
+    const runId = searchRunId;
+    resetSearchState();
+    if (!query) return;
     const regex = buildSearchRegex(query, caseSensitive);
     if (!regex) return;
+
+    if (editMode) {
+      editorHits = collectMatchRanges(editText, regex);
+      editorFindHtml = buildEditorFindHtml(editText, editorHits);
+      // Метки существуют только после тика: до него нельзя измерить их позиции.
+      // Пока индекс не выбран по видимой области, показываем первый — иначе
+      // счётчик на один тик выдал бы «0 / N».
+      currentHit = editorHits.length > 0 ? 0 : -1;
+      await tick();
+      // За тик текст могли изменить, режим переключить или панель закрыть.
+      if (runId !== searchRunId || !editMode) return;
+      syncEditorScroll();
+      currentHit = editorHits.length > 0 ? pickInitialEditorHit() : -1;
+      if (currentHit >= 0) showCurrentHit(scroll);
+      return;
+    }
+
+    if (!documentRoot) return;
     for (const node of collectSearchableTextNodes(documentRoot)) {
       markMatchesInTextNode(node, regex);
     }
@@ -594,14 +761,14 @@
     searchInput.select();
   }
 
-  /** Закрывает панель и снимает подсветку; документ остаётся на текущем совпадении. */
+  /** Закрывает панель и снимает подсветку в обоих режимах; документ остаётся
+   *  на текущем совпадении. Ожидающий тик поиска отсекается новым runId. */
   function closeSearch() {
     if (!searchOpen) return;
-    clearHighlightMarks();
+    searchRunId += 1;
+    resetSearchState();
     searchOpen = false;
     query = '';
-    hits = [];
-    currentHit = -1;
   }
 
   /** Планирует следующий опрос файла. Таймер у каждого цикла один, поэтому
@@ -639,11 +806,19 @@
     }
   }
 
-  /** Возвращает прокрутку оверлея подсветки в позицию textarea. */
+  /** Возвращает прокрутку оверлеев подсветки и поиска в позицию textarea:
+   *  слои имеют одинаковую геометрию, иначе метки уезжают от текста. */
   function syncEditorScroll() {
-    if (!editorInput || !editorHighlightEl) return;
-    editorHighlightEl.scrollTop = editorInput.scrollTop;
-    editorHighlightEl.scrollLeft = editorInput.scrollLeft;
+    if (!editorInput) return;
+    const { scrollTop, scrollLeft } = editorInput;
+    if (editorHighlightEl) {
+      editorHighlightEl.scrollTop = scrollTop;
+      editorHighlightEl.scrollLeft = scrollLeft;
+    }
+    if (editorFindEl) {
+      editorFindEl.scrollTop = scrollTop;
+      editorFindEl.scrollLeft = scrollLeft;
+    }
   }
 
   /** Снимает прокрутку и выделение textarea перед обновлением содержимого. */
@@ -673,11 +848,13 @@
     tick().then(syncEditorScroll);
   }
 
-  /** Ввод в редактор: обновляет текст и подсветку. */
+  /** Ввод в редактор: обновляет текст и подсветку, а открытый поиск пересобирает
+   *  совпадения по новому тексту без подматывания (курсор не должен прыгать). */
   function onEditorInput(event) {
     editText = event.currentTarget.value;
     updateHighlight();
     syncEditorScroll();
+    if (searchOpen && query) runSearch({ scroll: false });
   }
 
   /** Запоминает позицию каретки и прокрутку для возврата в редактор. */
@@ -763,21 +940,26 @@
       editMode = false;
       editText = source;
       externalChange = false;
+      linkTarget = '';
       await tick();
       if (contentEl) contentEl.scrollTop = scroll;
+      // Панель поиска переживает смену режима: совпадения пересобираются уже
+      // по отрисованному DOM.
+      if (searchOpen && query) runSearch({ scroll: false });
       return;
     }
 
-    if (searchOpen) closeSearch();
     previewScrollTop = contentEl ? contentEl.scrollTop : 0;
     editMode = true;
     editText = source;
     externalChange = false;
+    linkTarget = '';
     highlighted = highlightMarkdown(editText);
     await tick();
     syncEditorScroll();
     if (editorInput) editorInput.focus();
     restoreEditorState({ scroll: lastEditorScroll, ...lastEditorSelection });
+    if (searchOpen && query) runSearch({ scroll: false });
   }
 
   /** Горячие клавиши: Ctrl+F (Cmd+F) открывает поиск, Esc закрывает панель,
@@ -795,7 +977,7 @@
     }
 
     const findShortcut = primary && !event.altKey && (event.code === 'KeyF' || event.key.toLowerCase() === 'f');
-    if (findShortcut && !editMode) {
+    if (findShortcut) {
       event.preventDefault();
       openSearch();
       return;
@@ -920,7 +1102,7 @@
         class="findbar-btn"
         title="Предыдущее совпадение (Shift+Enter)"
         aria-label="Предыдущее совпадение"
-        disabled={hits.length === 0}
+        disabled={hitCount === 0}
         onclick={() => { stepSearch(-1); focusSearchInput(); }}
       >
         <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
@@ -931,7 +1113,7 @@
         class="findbar-btn"
         title="Следующее совпадение (Enter)"
         aria-label="Следующее совпадение"
-        disabled={hits.length === 0}
+        disabled={hitCount === 0}
         onclick={() => { stepSearch(1); focusSearchInput(); }}
       >
         <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
@@ -967,7 +1149,7 @@
     {#if editMode}
       <div class="editor">
         {#if externalChange}
-          <div class="editor-banner" role="alert">
+          <div class="editor-banner" class:below-findbar={searchOpen} role="alert">
             <span class="editor-banner-text">Файл изменён на диске. Ваши правки не потеряны.</span>
             <button type="button" class="editor-banner-btn" onclick={reloadFromDisk}>Загрузить с диска</button>
             <button
@@ -980,10 +1162,14 @@
         {/if}
 
         <!-- Текст textarea прозрачен: цветной текст рисует оверлей под ним.
-             Оба слоя имеют одинаковые шрифт, отступы и перенос строк,
-             поэтому каретка совпадает с подсветкой. -->
+             Все слои (подсветка, поиск, textarea) имеют одинаковые шрифт,
+             отступы и перенос строк, иначе каретка разойдётся с подсветкой. -->
         <div class="editor-body">
           <pre class="editor-highlight" bind:this={editorHighlightEl} aria-hidden="true">{@html highlighted}</pre>
+          <!-- Слой поиска: тот же текст и геометрия, что у textarea, но текст вне
+               совпадений прозрачен — его рисует слой подсветки. Метки <mark>
+               дают непрозрачную подложку и тёмный текст поверх синтаксиса. -->
+          <pre class="editor-find" bind:this={editorFindEl} aria-hidden="true">{@html editorFindHtml}</pre>
           <textarea
             class="editor-input"
             bind:this={editorInput}
@@ -1011,4 +1197,16 @@
       </div>
     {/if}
   </div>
+
+  {#if linkTarget && !editMode}
+    <!-- Адрес ссылки под курсором: полоса у нижнего края окна, не сдвигает документ -->
+    <div class="linkbar" aria-hidden="true">
+      <svg class="linkbar-icon" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+        <path d="M7 1 H11 V5" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+        <path d="M11 1 L5.8 6.2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+        <path d="M9 7.5 V10.5 H1.5 V3 H4.5" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+      <span class="linkbar-url">{linkTarget}</span>
+    </div>
+  {/if}
 </div>
