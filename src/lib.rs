@@ -253,7 +253,9 @@ fn write_styled_tag(
 
 /// Оформляет теги, которые comrak рендерит без стилей и мимо адаптера подсветки:
 /// инлайновый <code>, блок ```math и <blockquote>. Содержимое блоков кода и подсвеченный
-/// текст экранируют < и &, поэтому замена не задевает их.
+/// текст экранируют < и &, поэтому замена не задевает их. Теги из сырого HTML
+/// документа (рендер `unsafe`) под замену попадают только в виде ровно `<code>`
+/// или `<blockquote>` без атрибутов — именно так и нужно для вики.
 fn style_wiki_tags(html: String) -> String {
     let html = html.replace("<code>", &format!("<code style=\"{WIKI_INLINE_CODE_STYLE}\">"));
     let html = html.replace(
@@ -267,8 +269,12 @@ fn style_wiki_tags(html: String) -> String {
 
 /// Подставляет инлайновые цвета в спаны подсветки: вики не подключает CSS приложения,
 /// поэтому классы syntect в ней бесполезны. Цвета — только токенами Confluence, без
-/// нашего hex (см. CODE_COLOR_RULES). Спаны с class="" в разметке пишет только
-/// syntect (сырой HTML из исходника comrak экранирует), поэтому разбор безопасен.
+/// нашего hex (см. CODE_COLOR_RULES).
+///
+/// Сырой HTML документа тоже может содержать спаны, поэтому открывающий тег копируем
+/// целиком и лишь дописываем style перед `>`: иначе атрибуты после class (id, data-*)
+/// потерялись бы при пересборке тега. Спаны без известного класса проходят без
+/// изменений — в них ничего не добавляется.
 fn style_wiki_spans(html: String) -> String {
     const SPAN_OPEN: &str = "<span class=\"";
 
@@ -277,10 +283,12 @@ fn style_wiki_spans(html: String) -> String {
 
     while let Some(start) = rest.find(SPAN_OPEN) {
         let after = &rest[start + SPAN_OPEN.len()..];
-        // Классы заканчиваются кавычкой class-атрибута, после неё syntect пишет только ">".
+        // Классы заканчиваются кавычкой class-атрибута.
         let Some(class_end) = after.find('"') else { break };
-        let Some(tag_end) = after[class_end + 1..].find('>') else { break };
+        // Конец открывающего тега после class-атрибута: ищем `>` вне кавычек.
+        let Some(tag_rest) = tag_end_index(&after[class_end + 1..]) else { break };
         let classes = &after[..class_end];
+        let tag_end = class_end + 1 + tag_rest;
 
         out.push_str(&rest[..start]);
         out.push_str(SPAN_OPEN);
@@ -291,13 +299,36 @@ fn style_wiki_spans(html: String) -> String {
             out.push_str(token);
             out.push_str(")\"");
         }
+        // Остаток открывающего тега после class-атрибута (чужие атрибуты) без `>`.
+        out.push_str(&after[class_end + 1..tag_end]);
         out.push('>');
 
-        rest = &after[class_end + 1 + tag_end + 1..];
+        rest = &after[tag_end + 1..];
     }
 
     out.push_str(rest);
     out
+}
+
+/// Ищет индекс `>` вне кавычек атрибутов — настоящий конец открывающего тега.
+/// Сырой HTML из документа может нести значения с `>` (например title="a>b"),
+/// и простой поиск `>` обрезал бы тег посреди атрибута.
+fn tag_end_index(tag_rest: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (index, ch) in tag_rest.char_indices() {
+        match ch {
+            '"' | '\'' => {
+                if quote == Some(ch) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(ch);
+                }
+            }
+            '>' if quote.is_none() => return Some(index),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Результат чтения файла: имя документа (для title окна), готовый HTML, базовая
@@ -351,8 +382,18 @@ fn build_document(md_path: &Path, source: String) -> MarkdownDoc {
 }
 
 /// Настройки парсера, общие для экранного просмотра и копирования разметки:
-/// GFM-расширения (таблицы, зачёркнутый текст, task-списки, автоссылки) и
-/// tagfilter — фильтр неожиданных HTML-тегов из исходного markdown.
+/// GFM-расширения (таблицы, зачёркнутый текст, task-списки, автоссылки),
+/// tagfilter — фильтр неожиданных HTML-тегов из исходного markdown и
+/// render.r#unsafe — рендер сырых HTML-блоков и инлайновых тегов как разметки.
+///
+/// По умолчанию comrak считает HTML небезопасным и вырезает его, подставляя
+/// комментарий `<!-- raw HTML omitted -->`: именно поэтому `<p align="center">`,
+/// `<h1>`, `<img>`, `<details>` и `<br>` из README не отображались. GFM-документы
+/// (GitHub, GitLab) такой HTML показывают, поэтому включаем рендер, а чтобы
+/// сохранить защиту — оставляем tagfilter: он экранирует script/style/iframe/
+/// textarea/title/xmp/noembed/noframes/plaintext. Исполняемые атрибуты
+/// (onclick, onerror) и опасные схемы ссылок вычищает фронтенд перед вставкой
+/// разметки в DOM: tagfilter их не покрывает.
 fn markdown_options() -> Options<'static> {
     let mut opts = Options::default();
     opts.extension.strikethrough = true;
@@ -360,6 +401,7 @@ fn markdown_options() -> Options<'static> {
     opts.extension.table = true;
     opts.extension.autolink = true;
     opts.extension.tasklist = true;
+    opts.render.r#unsafe = true;
     opts
 }
 
@@ -501,4 +543,86 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("Ошибка запуска tauri-приложения");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Сырой HTML из GFM-документа должен попадать в разметку тегами, а не
+    /// комментарием `<!-- raw HTML omitted -->`: из-за вырезания HTML не работала
+    /// центрированная шапка README с `<p align="center">`, `<h1>` и `<img>`.
+    #[test]
+    fn raw_html_survives_render() {
+        let html = render_html(
+            "<p align=\"center\">\n  <b>English</b><br>\n  <img src=\"assets/icon.png\" width=\"128\">\n</p>\n",
+            CodeRender::Screen,
+        );
+        assert!(html.contains("<p align=\"center\">"), "нет HTML-блока: {html}");
+        assert!(html.contains("<br>"), "нет инлайнового HTML: {html}");
+        assert!(!html.contains("raw HTML omitted"), "HTML вырезан: {html}");
+    }
+
+    /// tagfilter остаётся включённым: опасные теги экранируются, даже когда
+    /// сырой HTML рендерится как разметка.
+    #[test]
+    fn dangerous_tags_are_filtered() {
+        let html = render_html("<script>\nalert(1)\n</script>\n", CodeRender::Screen);
+        assert!(!html.contains("<script>"), "script не отфильтрован: {html}");
+        assert!(html.contains("&lt;script>"), "ожидалось экранирование: {html}");
+    }
+
+    /// Вики-режим теперь тоже рендерит сырой HTML документа, поэтому спаны из
+    /// документа не должны терять свои атрибуты при подстановке цветов.
+    #[test]
+    fn wiki_spans_keep_raw_html_attributes() {
+        let raw = "<p><span class=\"custom\" id=\"mark\">текст</span></p>";
+        assert_eq!(style_wiki_spans(raw.to_string()), raw);
+
+        let highlighted = "<span class=\"keyword\" data-x=\"1\">fn</span>";
+        assert_eq!(
+            style_wiki_spans(highlighted.to_string()),
+            "<span class=\"keyword\" style=\"color:var(--ds-text-code-keywords)\" data-x=\"1\">fn</span>"
+        );
+    }
+
+    /// Тег из сырого HTML с атрибутами не подменяется: литеральная замена
+    /// рассчитана только на пустой `<code>`/`<blockquote>` из comrak.
+    #[test]
+    fn wiki_tags_leave_raw_html_untouched() {
+        let raw = "<code class=\"mine\">x</code>";
+        assert_eq!(style_wiki_tags(raw.to_string()), raw);
+    }
+
+    /// Оба режима отдают сырой HTML как разметку, а вики-режим дополнительно
+    /// оформляет блок кода инлайновыми стилями.
+    #[test]
+    fn wiki_mode_keeps_html_and_styles_code() {
+        let html = render_html(
+            "<p align=\"center\"><b>Title</b></p>\n\n```rust\nfn main() {}\n```\n",
+            CodeRender::Wiki,
+        );
+        assert!(html.contains("<p align=\"center\">"), "нет HTML: {html}");
+        assert!(html.contains("<pre style="), "нет стилей кода: {html}");
+        assert!(!html.contains("raw HTML omitted"), "HTML вырезан: {html}");
+    }
+
+    /// Значение атрибута с `>` внутри не обрывает тег: конец тега ищется вне кавычек.
+    #[test]
+    fn wiki_spans_keep_attributes_with_gt_in_value() {
+        let raw = "<span class=\"keyword\" title=\"a>b\">fn</span>";
+        assert_eq!(
+            style_wiki_spans(raw.to_string()),
+            "<span class=\"keyword\" style=\"color:var(--ds-text-code-keywords)\" title=\"a>b\">fn</span>"
+        );
+    }
+
+    /// Инлайновые HTML-теги посреди markdown-абзаца тоже остаются разметкой:
+    /// так в README пишут <kbd>, <sup> и <br> внутри текста.
+    #[test]
+    fn inline_html_in_paragraph_survives() {
+        let html = render_html("Нажмите <kbd>Ctrl</kbd> и <sup>2</sup>.\n", CodeRender::Screen);
+        assert!(html.contains("<kbd>Ctrl</kbd>"), "нет инлайнового HTML: {html}");
+        assert!(!html.contains("raw HTML omitted"), "HTML вырезан: {html}");
+    }
 }

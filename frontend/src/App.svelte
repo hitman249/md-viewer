@@ -227,7 +227,7 @@
       document.title = name;
 
       await tick();
-      rewriteImageSrcs();
+      prepareRenderedHtml();
       // Возвращаем прокрутку до пересчёта поиска: pickInitialHit выбирает
       // совпадение по видимой области и должен видеть прежнюю позицию.
       if (keepScroll && contentEl) contentEl.scrollTop = viewScroll;
@@ -247,9 +247,10 @@
     }
   }
 
-  /** Применяет документ, полученный от Rust, к состоянию компонента. */
+  /** Применяет документ, полученный от Rust, к состоянию компонента.
+   *  Разметка с сырым HTML проходит очистку до вставки в DOM. */
   function applyDocument(doc) {
-    html = doc.html;
+    html = sanitizeMarkup(doc.html);
     source = doc.source;
     name = doc.name;
     baseDir = doc.base_dir;
@@ -268,12 +269,66 @@
     return out.join('/');
   }
 
+  /** Схемы URL, исполняющие код в вебвью: значения href/src с ними вычищаем из
+   *  разметки документа. data:image/* не трогаем — такие картинки безопасны
+   *  и встречаются в README, но data:text/html и data:image/svg исполняют код. */
+  const UNSAFE_URL_PREFIXES = ['javascript:', 'vbscript:', 'data:text/html', 'data:image/svg'];
+
+  /** Атрибуты, значение которых браузер трактует как URL. */
+  const URL_ATTRIBUTES = ['href', 'src', 'action', 'formaction', 'xlink:href'];
+
+  /** Теги, которые уводят окно с документа или грузят чужой документ:
+   *  meta http-equiv=refresh, base (меняет базу относительных ссылок), link,
+   *  object/embed (чужой документ внутри страницы), form (submit).
+   *  script/iframe уже экранирует tagfilter в comrak — здесь они страховка
+   *  на случай смены настроек парсера. */
+  const BLOCKED_TAGS = new Set(['meta', 'link', 'base', 'object', 'embed', 'form', 'script', 'iframe']);
+
+  /** Проверяет, опасен ли URL из атрибута. Браузер игнорирует пробелы
+   *  и управляющие символы внутри схемы (java\nscript:), поэтому перед
+   *  сравнением их убираем: значение уже раскодировано парсером HTML. */
+  function isUnsafeUrl(value) {
+    const normalized = value.replace(/[\s\u0000-\u001f]/g, '').toLowerCase();
+    return UNSAFE_URL_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+  }
+
+  /** Рендер сырого HTML включён, поэтому перед вставкой разметки в живой DOM
+   *  вычищаем исполняемые части. Разбираем через DOMParser: его документ инертный
+   *  — картинки не грузятся, обработчики не срабатывают, — значит onerror/onload
+   *  удаляются раньше, чем теги попадут в окно. tagfilter в comrak закрывает
+   *  только список тегов (script/style/iframe/…); onclick, onerror и
+   *  javascript:-ссылки он не трогает, поэтому их убираем здесь. Здесь же
+   *  удаляются теги, уводящие окно с документа (meta refresh, base, object/embed). */
+  function sanitizeMarkup(markup) {
+    const parsed = new DOMParser().parseFromString(markup, 'text/html');
+    parsed.body.querySelectorAll('*').forEach((element) => {
+      for (const attribute of Array.from(element.attributes)) {
+        const attrName = attribute.name.toLowerCase();
+        const unsafe =
+          attrName.startsWith('on') ||
+          (URL_ATTRIBUTES.includes(attrName) && isUnsafeUrl(attribute.value));
+        if (unsafe) element.removeAttribute(attribute.name);
+      }
+    });
+    parsed.body.querySelectorAll([...BLOCKED_TAGS].join(',')).forEach((element) => {
+      if (element.tagName.toLowerCase() === 'form') {
+        // У формы сохраняем содержимое: опасен сам тег (submit уводит окно
+        // на другой URL), а поля и текст в README осмысленны.
+        element.replaceWith(...Array.from(element.childNodes));
+      } else {
+        element.remove();
+      }
+    });
+    return parsed.body.innerHTML;
+  }
+
   /** Переписывает src локальных <img>, чтобы они грузились через asset-протокол Tauri.
    *  Относительные пути comrak оставляет как есть — они резолвятся относительно
    *  origin вебвью (tauri://localhost), а не папки документа, поэтому без этой
    *  правки картинки не отображаются. Внешние/встроенные схемы не трогаем. */
   function rewriteImageSrcs() {
-    document.querySelectorAll('.markdown-body img').forEach((img) => {
+    if (!documentRoot) return;
+    documentRoot.querySelectorAll('img').forEach((img) => {
       const src = img.getAttribute('src') || '';
       if (!src) return;
       if (/^(https?|data|asset|file|ftp|mailto):/i.test(src)) return;
@@ -286,6 +341,13 @@
       }
       img.src = convertFileSrc(resolveImagePath(raw));
     });
+  }
+
+  /** Готовит вставленную в DOM разметку к показу: переписывает src локальных
+   *  картинок на asset-протокол Tauri. Вызывается после tick(), т.е. по уже
+   *  созданным узлам документа. */
+  function prepareRenderedHtml() {
+    rewriteImageSrcs();
   }
 
   // При монтировании компонента сразу открываем документ и запускаем опрос
@@ -672,7 +734,7 @@
       highlighted = highlightMarkdown(editText);
 
       await tick();
-      rewriteImageSrcs();
+      prepareRenderedHtml();
       restoreEditorState(editorState);
       showSaveResult(SaveState.Saved);
     } catch {
