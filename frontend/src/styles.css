@@ -315,40 +315,25 @@ body {
   white-space: pre-wrap;
   overflow-wrap: break-word;
   word-break: normal;
-  scrollbar-gutter: stable;
 }
 
-/* Цветной слой только рисует текст: события мыши и фокус — у textarea. */
+/* Цветной слой только рисует текст: события мыши и фокус — у textarea.
+   Оверлеи не показывают свои полосы прокрутки (overflow: hidden), но остаются
+   scroll-контейнерами: их scrollTop выставляет syncEditorScroll. Видимую полосу
+   прокрутки рисует textarea — это нативная полоса WebKit, как в просмотре
+   документа, без дублирования на оверлеях. */
 .editor-highlight {
-  overflow: auto;
+  overflow: hidden;
   color: var(--fg);
   background: var(--bg);
   pointer-events: none;
-}
-
-/* Скроллбар оверлеев невидим, но сохраняет ту же ширину, что у textarea,
-   поэтому перенос длинных строк в обоих слоях совпадает. */
-.editor-highlight::-webkit-scrollbar,
-.editor-find::-webkit-scrollbar,
-.editor-input::-webkit-scrollbar {
-  width: 14px;
-  height: 14px;
-}
-
-.editor-highlight::-webkit-scrollbar-thumb,
-.editor-highlight::-webkit-scrollbar-track,
-.editor-highlight::-webkit-scrollbar-corner,
-.editor-find::-webkit-scrollbar-thumb,
-.editor-find::-webkit-scrollbar-track,
-.editor-find::-webkit-scrollbar-corner {
-  background: transparent;
 }
 
 /* Слой поиска редактора: текст вне совпадений прозрачен — его рисует слой
    подсветки; <mark> кладёт непрозрачную подложку и тёмный текст поверх неё,
    поэтому совпадение читается и внутри подсвеченного синтаксиса. */
 .editor-find {
-  overflow: auto;
+  overflow: hidden;
   background: transparent;
   color: transparent;
   pointer-events: none;

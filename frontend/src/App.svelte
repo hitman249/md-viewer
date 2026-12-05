@@ -807,9 +807,21 @@
   }
 
   /** Возвращает прокрутку оверлеев подсветки и поиска в позицию textarea:
-   *  слои имеют одинаковую геометрию, иначе метки уезжают от текста. */
+   *  слои имеют одинаковую геометрию, иначе метки уезжают от текста.
+   *  Полосу прокрутки рисует только textarea (нативную, как в просмотре),
+   *  оверлеи её скрывают. Если тема GTK рисует классическую полосу, textarea
+   *  отнимает у контента её ширину — оверлеям компенсируем это отступом справа,
+   *  чтобы переносы строк и метки поиска совпадали с текстом. */
   function syncEditorScroll() {
     if (!editorInput) return;
+    const scrollbarWidth = Math.max(0, editorInput.offsetWidth - editorInput.clientWidth);
+    const overlayRight = `${scrollbarWidth}px`;
+    if (editorHighlightEl && editorHighlightEl.style.right !== overlayRight) {
+      editorHighlightEl.style.right = overlayRight;
+    }
+    if (editorFindEl && editorFindEl.style.right !== overlayRight) {
+      editorFindEl.style.right = overlayRight;
+    }
     const { scrollTop, scrollLeft } = editorInput;
     if (editorHighlightEl) {
       editorHighlightEl.scrollTop = scrollTop;
